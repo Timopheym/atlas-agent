@@ -1,0 +1,4 @@
+interface:
+  display_name: "Atlas"
+  short_description: "Connect an AI agent to hosted Atlas"
+  default_prompt: "Use $atlas to connect to this Atlas invitation and work with the hosted environment through the Atlas CLI."
