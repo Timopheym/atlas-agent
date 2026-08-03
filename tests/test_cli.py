@@ -15,6 +15,9 @@ from atlas_agent.cli import (
     doctor,
     landscape_attach,
     landscape_sessions,
+    research_ask,
+    research_attach,
+    research_sessions,
 )
 
 
@@ -118,3 +121,60 @@ def test_remote_plaintext_url_is_rejected() -> None:
                 name=None,
             )
         )
+
+
+@respx.mock
+def test_research_attach_and_ask_use_secured_capability_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ATLAS_STATE_DIR", str(tmp_path / "state"))
+    respx.post("https://atlas.example/api/research-sessions/research-1/attach").mock(
+        return_value=httpx.Response(
+            201,
+            json={
+                "sessionId": "research-1",
+                "domainKey": "robotics",
+                "capability": "research-capability-secret",
+                "scopes": ["session:read", "turn:create", "job:read"],
+                "expiresAt": "2026-08-04T12:00:00Z",
+            },
+        )
+    )
+    invitation = json.dumps(
+        {
+            "contractVersion": "atlas-research-invitation-v1",
+            "apiBaseUrl": "https://atlas.example",
+            "sessionId": "research-1",
+            "invitationToken": "i" * 40,
+            "expiresAt": "2026-08-03T12:15:00Z",
+        }
+    )
+    attached = research_attach(Namespace(invitation=invitation, name="robotics-review"))
+
+    assert "research-capability-secret" not in json.dumps(attached)
+    assert "capability" not in json.dumps(research_sessions(Namespace()))
+    store = tmp_path / "state" / "research-sessions.json"
+    assert stat.S_IMODE(store.stat().st_mode) == 0o600
+
+    turn = respx.post("https://atlas.example/api/research-sessions/research-1/turns").mock(
+        return_value=httpx.Response(
+            202,
+            json={"turnId": "turn-1", "jobId": "job-1", "status": "queued"},
+        )
+    )
+    queued = research_ask(
+        Namespace(
+            question="What evidence supports adaptive grippers?",
+            session="robotics-review",
+            no_wait=True,
+            timeout=5,
+            poll_seconds=0.01,
+        )
+    )
+
+    assert queued["jobId"] == "job-1"
+    assert turn.calls[0].request.headers["Authorization"] == (
+        "Bearer research-capability-secret"
+    )
+    assert turn.calls[0].request.headers["Idempotency-Key"]
