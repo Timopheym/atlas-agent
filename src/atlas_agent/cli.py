@@ -9,6 +9,7 @@ import platform
 import stat
 import sys
 import tempfile
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Never
@@ -39,6 +40,10 @@ def _store_path() -> Path:
     return _state_root() / "landscape-sessions.json"
 
 
+def _research_store_path() -> Path:
+    return _state_root() / "research-sessions.json"
+
+
 def _load_store() -> dict[str, Any]:
     path = _store_path()
     if not path.exists():
@@ -53,6 +58,32 @@ def _write_store(store: dict[str, Any]) -> None:
     path = _store_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=".landscape-", dir=path.parent)
+    try:
+        os.fchmod(descriptor, stat.S_IRUSR | stat.S_IWUSR)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(store, handle, sort_keys=True)
+            handle.write("\n")
+        os.replace(temporary, path)
+        path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _load_research_store() -> dict[str, Any]:
+    path = _research_store_path()
+    if not path.exists():
+        return {"version": 1, "active": None, "sessions": {}}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("version") != 1:
+        raise AtlasCliError("unsupported Atlas research credential store")
+    return raw
+
+
+def _write_research_store(store: dict[str, Any]) -> None:
+    path = _research_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".research-", dir=path.parent)
     try:
         os.fchmod(descriptor, stat.S_IRUSR | stat.S_IWUSR)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
@@ -102,10 +133,13 @@ def _request(
     token: str | None = None,
     payload: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     headers = {"Accept": "application/json", "User-Agent": f"atlas-agent/{__version__}"}
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
+    if extra_headers:
+        headers.update(extra_headers)
     try:
         response = httpx.request(
             method,
@@ -118,6 +152,8 @@ def _request(
         )
     except httpx.HTTPError as exc:
         raise AtlasCliError(f"cannot reach Atlas: {type(exc).__name__}") from exc
+    if response.status_code == 204:
+        return {"status": "ok"}
     return _json_response(response)
 
 
@@ -267,6 +303,22 @@ def _resolve_session(reference: str | None) -> tuple[dict[str, Any], dict[str, A
         )
     if not key or key not in sessions:
         raise AtlasCliError("no attached Landscape session matches the requested reference")
+    return store, sessions[key]
+
+
+def _resolve_research_session(
+    reference: str | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    store = _load_research_store()
+    key = reference or store.get("active")
+    sessions = store.get("sessions", {})
+    if key and key not in sessions:
+        key = next(
+            (alias for alias, record in sessions.items() if record.get("sessionId") == key),
+            None,
+        )
+    if not key or key not in sessions:
+        raise AtlasCliError("no attached research session matches the requested reference")
     return store, sessions[key]
 
 
@@ -442,6 +494,198 @@ def _landscape_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     return handlers[command](args)
 
 
+def _research_invitation(raw: str) -> tuple[str, str, str, str | None]:
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise AtlasCliError(f"invalid research invitation JSON: {exc.msg}") from exc
+    if not isinstance(payload, dict) or payload.get("contractVersion") != (
+        "atlas-research-invitation-v1"
+    ):
+        raise AtlasCliError("input is not an Atlas research invitation")
+    api_base = _safe_origin(str(payload.get("apiBaseUrl", "")))
+    session_id = str(payload.get("sessionId", "")).strip()
+    token = str(payload.get("invitationToken", "")).strip()
+    expires_at = str(payload.get("expiresAt", "")).strip() or None
+    if not session_id or len(token) < 32:
+        raise AtlasCliError("research invitation is incomplete")
+    return api_base, session_id, token, expires_at
+
+
+def research_attach(args: argparse.Namespace) -> dict[str, Any]:
+    raw = sys.stdin.read() if args.invitation in {None, "-"} else str(args.invitation)
+    api_base, session_id, invitation_token, invitation_expiry = _research_invitation(raw)
+    payload = _request(
+        "POST",
+        f"{api_base}/api/research-sessions/{session_id}/attach",
+        payload={"invitationToken": invitation_token},
+    )
+    alias = args.name or session_id
+    store = _load_research_store()
+    sessions = store.setdefault("sessions", {})
+    sessions[alias] = {
+        "alias": alias,
+        "sessionId": session_id,
+        "domainKey": payload["domainKey"],
+        "apiBaseUrl": api_base,
+        "capability": payload["capability"],
+        "scopes": payload["scopes"],
+        "expiresAt": payload["expiresAt"],
+    }
+    store["active"] = alias
+    _write_research_store(store)
+    return {
+        "status": "attached",
+        "session": {
+            "alias": alias,
+            "sessionId": session_id,
+            "domainKey": payload["domainKey"],
+            "scopes": payload["scopes"],
+            "expiresAt": payload["expiresAt"],
+            "invitationExpiresAt": invitation_expiry,
+        },
+    }
+
+
+def research_sessions(_args: argparse.Namespace) -> dict[str, Any]:
+    store = _load_research_store()
+    return {
+        "status": "ok",
+        "active": store.get("active"),
+        "sessions": [
+            {key: value for key, value in record.items() if key != "capability"}
+            for record in store.get("sessions", {}).values()
+        ],
+    }
+
+
+def _research_get(record: dict[str, Any]) -> dict[str, Any]:
+    return _request(
+        "GET",
+        f"{record['apiBaseUrl']}/api/research-sessions/{record['sessionId']}",
+        token=record["capability"],
+    )
+
+
+def research_show(args: argparse.Namespace) -> dict[str, Any]:
+    _store, record = _resolve_research_session(args.session)
+    return _research_get(record)
+
+
+def _research_job(record: dict[str, Any], job_id: str) -> dict[str, Any]:
+    return _request(
+        "GET",
+        f"{record['apiBaseUrl']}/api/research-sessions/{record['sessionId']}/jobs/{job_id}",
+        token=record["capability"],
+    )
+
+
+def research_ask(args: argparse.Namespace) -> dict[str, Any]:
+    _store, record = _resolve_research_session(args.session)
+    raw = sys.stdin.read() if args.question in {None, "-"} else str(args.question)
+    question = " ".join(raw.split())
+    if len(question) < 3:
+        raise AtlasCliError("research question must contain at least three characters")
+    created = _request(
+        "POST",
+        f"{record['apiBaseUrl']}/api/research-sessions/{record['sessionId']}/turns",
+        token=record["capability"],
+        payload={"question": question},
+        extra_headers={"Idempotency-Key": str(uuid4())},
+    )
+    if args.no_wait:
+        return {"status": "queued", **created}
+    deadline = time.monotonic() + args.timeout
+    while time.monotonic() < deadline:
+        job = _research_job(record, str(created["jobId"]))
+        if job.get("status") in {"succeeded", "failed", "cancelled"}:
+            if job.get("status") != "succeeded":
+                job["_exitCode"] = 1
+            return job
+        time.sleep(args.poll_seconds)
+    raise AtlasCliError(
+        "research job is still running; use `atlas research status --job "
+        f"{created['jobId']}` to continue"
+    )
+
+
+def research_status(args: argparse.Namespace) -> dict[str, Any]:
+    _store, record = _resolve_research_session(args.session)
+    if args.job:
+        return _research_job(record, args.job)
+    snapshot = _research_get(record)
+    return {
+        "status": "ok",
+        "sessionId": snapshot["id"],
+        "domainKey": snapshot["domainKey"],
+        "title": snapshot["title"],
+        "indexRelease": snapshot["indexRelease"],
+        "jobs": [turn["job"] for turn in snapshot.get("turns", [])],
+    }
+
+
+def _job_reference(record: dict[str, Any], requested: str | None) -> str:
+    if requested:
+        return requested
+    turns = _research_get(record).get("turns", [])
+    if not turns:
+        raise AtlasCliError("research session has no turns")
+    return str(turns[-1]["job"]["id"])
+
+
+def research_evidence(args: argparse.Namespace) -> dict[str, Any]:
+    _store, record = _resolve_research_session(args.session)
+    job_id = _job_reference(record, args.job)
+    return _request(
+        "GET",
+        f"{record['apiBaseUrl']}/api/research-sessions/{record['sessionId']}"
+        f"/jobs/{job_id}/evidence",
+        token=record["capability"],
+    )
+
+
+def research_asset(args: argparse.Namespace) -> dict[str, Any]:
+    _store, record = _resolve_research_session(args.session)
+    return _request(
+        "GET",
+        f"{record['apiBaseUrl']}/api/research-sessions/{record['sessionId']}"
+        f"/assets/{args.artifact_id}",
+        token=record["capability"],
+    )
+
+
+def research_detach(args: argparse.Namespace) -> dict[str, Any]:
+    store, record = _resolve_research_session(args.session)
+    server = "not_requested"
+    if not args.local_only:
+        _request(
+            "DELETE",
+            f"{record['apiBaseUrl']}/api/research-sessions/{record['sessionId']}/attachment",
+            token=record["capability"],
+        )
+        server = "revoked"
+    alias = record["alias"]
+    del store["sessions"][alias]
+    if store.get("active") == alias:
+        store["active"] = next(iter(store["sessions"]), None)
+    _write_research_store(store)
+    return {"status": "detached", "sessionId": record["sessionId"], "server": server}
+
+
+def _research_dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    handlers = {
+        "attach": research_attach,
+        "sessions": research_sessions,
+        "ask": research_ask,
+        "status": research_status,
+        "show": research_show,
+        "evidence": research_evidence,
+        "asset": research_asset,
+        "detach": research_detach,
+    }
+    return handlers[args.research_command](args)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="atlas", description=__doc__)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -485,6 +729,39 @@ def _build_parser() -> argparse.ArgumentParser:
     detach = landscape_sub.add_parser("detach", help="revoke and forget an agent credential")
     detach.add_argument("--session", help="session alias (defaults to active)")
     detach.add_argument("--local-only", action="store_true")
+
+    research = sub.add_parser("research", help="use a durable Atlas research session")
+    research_sub = research.add_subparsers(dest="research_command", required=True)
+    research_attach_parser = research_sub.add_parser(
+        "attach", help="exchange a one-time research invitation"
+    )
+    research_attach_parser.add_argument(
+        "invitation", nargs="?", help="invitation JSON ('-' reads stdin)"
+    )
+    research_attach_parser.add_argument("--name", help="local session alias")
+    research_sub.add_parser("sessions", help="list locally attached research sessions")
+    ask = research_sub.add_parser("ask", help="create a cited research turn")
+    ask.add_argument("question", nargs="?", help="question text ('-' reads stdin)")
+    ask.add_argument("--session", help="session alias (defaults to active)")
+    ask.add_argument("--no-wait", action="store_true", help="return after the job is queued")
+    ask.add_argument("--timeout", type=float, default=300)
+    ask.add_argument("--poll-seconds", type=float, default=1.0)
+    status = research_sub.add_parser("status", help="read session or job progress")
+    status.add_argument("--session", help="session alias (defaults to active)")
+    status.add_argument("--job", help="job id")
+    show = research_sub.add_parser("show", help="read the shared session and answers")
+    show.add_argument("--session", help="session alias (defaults to active)")
+    evidence = research_sub.add_parser("evidence", help="read an immutable evidence bundle")
+    evidence.add_argument("--session", help="session alias (defaults to active)")
+    evidence.add_argument("--job", help="job id (defaults to latest turn)")
+    asset = research_sub.add_parser("asset", help="resolve an admitted source asset")
+    asset.add_argument("artifact_id", help="Atlas artifact id")
+    asset.add_argument("--session", help="session alias (defaults to active)")
+    research_detach_parser = research_sub.add_parser(
+        "detach", help="revoke and forget a research capability"
+    )
+    research_detach_parser.add_argument("--session", help="session alias (defaults to active)")
+    research_detach_parser.add_argument("--local-only", action="store_true")
     return parser
 
 
@@ -507,6 +784,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = connect_test(args)
         elif args.command == "landscape":
             result = _landscape_dispatch(args)
+        elif args.command == "research":
+            result = _research_dispatch(args)
         else:
             raise AtlasCliError("unknown Atlas command")
         exit_code = int(result.pop("_exitCode", 0))

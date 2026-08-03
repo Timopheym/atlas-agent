@@ -51,6 +51,22 @@ The CLI emits one JSON object per command. Invitations and attached credentials 
 Credentials are stored with mode `0600` under `ATLAS_STATE_DIR`, or under the platform user-state
 directory by default. Plain HTTP is accepted only for loopback development environments.
 
+Atlas Research sessions are durable and shared with the web workspace. Copy the invitation JSON
+from **Open in agent**, then use the same cited answer/evidence record from the CLI:
+
+```sh
+atlas research attach -
+atlas research show
+atlas research ask 'What evidence supports this comparison?'
+atlas research evidence
+atlas research asset 0123456789abcdef
+atlas research detach
+```
+
+`research ask` waits for the durable job by default. `--no-wait` returns its job id for later use
+with `atlas research status --job <job-id>`. Capability credentials are scoped to one session and
+stored separately from short-lived Landscape credentials.
+
 ## Development
 
 ```sh

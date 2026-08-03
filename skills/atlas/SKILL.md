@@ -1,6 +1,6 @@
 ---
 name: atlas
-description: Connect to and operate short-lived sessions in a hosted Progress Atlas environment through the installed `atlas` JSON CLI. Use when a user supplies an Atlas invitation URL, asks an agent to navigate or filter a live Atlas Landscape, or wants to verify that their Atlas CLI and agent skill are installed and connected.
+description: Connect to hosted Progress Atlas through the installed JSON CLI. Use for live Landscape invitations, durable Research invitations, evidence-bound Atlas questions, or CLI and skill connection checks.
 ---
 
 # Atlas
@@ -43,3 +43,30 @@ Use `atlas landscape watch` only when the user asks to follow browser changes co
 
 Landscape commands control presentation state only. Never use them to edit findings, evidence,
 ontology, sources, or other persistent Atlas data.
+
+## Join a durable Research session
+
+1. Pass the invitation JSON through stdin. Never echo or save the invitation itself:
+
+   ```sh
+   atlas research attach -
+   ```
+
+2. Read shared state with `atlas research show` before asking a question.
+3. Ask through stdin when the question contains private or shell-sensitive text:
+
+   ```sh
+   atlas research ask -
+   ```
+
+   The default waits for the durable job. Use `--no-wait`, then
+   `atlas research status --job <job-id>`, only when work should continue asynchronously.
+4. Inspect the immutable retrieval record with `atlas research evidence [--job <job-id>]`.
+   Resolve a cited source with `atlas research asset <artifact-id>`; do not fetch a different
+   public copy and present it as the admitted Atlas version.
+5. Use `atlas research detach` only when the user asks to revoke this agent's session capability.
+
+Research answers are evidence-bound. Preserve each statement's `epistemicClass`, citations, and
+coverage limits when reporting results. A `no_matches` or `discovery_required` result is not
+evidence that a proposition is false. Fresh discovery cannot support an answer until Atlas admits
+it to a sealed publication.
